@@ -158,7 +158,8 @@ function registerProgressQrButton(folium) {
             button.disabled = true;
             try {
                 const info = await folium.rpc.call('remote-show-qr');
-                toast(folium, info?.url ? `手机遥控二维码已打开：${info.url}` : '手机遥控二维码已打开', 'success', 6000);
+                const lifetime = Number.isFinite(info?.ttlSeconds) ? `（${info.ttlSeconds} 秒内有效，仅可使用一次）` : '（短期有效，仅可使用一次）';
+                toast(folium, info?.url ? `手机遥控配对二维码已打开${lifetime}：${info.url}` : `手机遥控配对二维码已打开${lifetime}`, 'success', 6000);
             } catch (error) {
                 toast(folium, `打开手机遥控二维码失败：${errorMessage(error)}`, 'error', 6000);
             } finally {
@@ -708,16 +709,31 @@ export default function activate(folium) {
     });
 
     folium.registries.commands.register({
+        id: 'web-remote-show-code',
+        label: { 'zh-CN': '手机遥控：查看访问口令', en: 'Mobile remote: show access code' },
+        description: {
+            'zh-CN': '仅在本机 Folia 中显示当前访问口令，口令不会写入日志。若系统安全存储不可用，重启后请使用短期二维码或重置访问口令。',
+            en: 'Show the current access code locally in Folia. The code is never written to logs. If secure storage is unavailable, use a short-lived QR code or reset the code after a restart.',
+        },
+        run: async () => {
+            const info = await folium.rpc.call('remote-show-code');
+            toast(folium, `访问口令：${info.code}\n地址：${info.urls[0] || '暂不可用'}`, 'info', 20_000);
+            return { code: info.code, urls: info.urls };
+        },
+    });
+
+    folium.registries.commands.register({
         id: 'web-remote-show-qr',
         label: { 'zh-CN': '手机遥控：显示二维码', en: 'Mobile remote: show QR code' },
         description: {
-            'zh-CN': '打开二维码窗口，手机扫码后自动填写访问口令并登录。二维码包含永久口令，请勿外发。',
-            en: 'Open a QR code that signs in a phone automatically. It contains the permanent access code; do not share it.',
+            'zh-CN': '打开短期、一次性的手机配对二维码，扫码自动登录。二维码 2 分钟内有效，不包含长期访问口令。',
+            en: 'Open a short-lived, single-use pairing QR code for automatic sign-in. It expires in 2 minutes and does not contain the long-lived access code.',
         },
         run: async () => {
             const info = await folium.rpc.call('remote-show-qr');
-            toast(folium, `二维码已打开：${info.url}`, 'success', 6000);
-            return { url: info.url };
+            const lifetime = Number.isFinite(info.ttlSeconds) ? `（${info.ttlSeconds} 秒内有效，仅可使用一次）` : '';
+            toast(folium, `配对二维码已打开${lifetime}：${info.url}`, 'success', 6000);
+            return { url: info.url, expiresAt: info.expiresAt, ttlSeconds: info.ttlSeconds };
         },
     });
 
@@ -725,8 +741,8 @@ export default function activate(folium) {
         id: 'web-remote-reset-code',
         label: { 'zh-CN': '手机遥控：重置访问口令', en: 'Mobile remote: reset access code' },
         description: {
-            'zh-CN': '生成新的访问口令，并让所有已登录手机退出。',
-            en: 'Generate a new access code and sign out all paired phones.',
+            'zh-CN': '生成新的访问口令，并让所有已登录设备和实时连接立即失效；重启后也不会恢复旧登录。',
+            en: 'Generate a new access code and immediately revoke all signed-in devices and live connections. Old sessions stay invalid after a restart.',
         },
         run: async () => {
             const info = await folium.rpc.call('remote-reset-code');

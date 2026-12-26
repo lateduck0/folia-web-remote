@@ -12,6 +12,7 @@ const SESSIONS_FILE = 'web-remote-sessions.json';
 const COMMAND_TIMEOUT_MS = 4_000;
 const LONG_COMMAND_TIMEOUT_MS = 30_000;
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const PAIRING_TTL_MS = 2 * 60 * 1000;
 const MAX_CATALOG = 3_000;
 // 客户端心跳 15 秒一次，后台被节流时约每分钟一次；阈值留足余量，主进程不主动唤醒渲染进程。
 const OFFLINE_TIMEOUT_MS = 180_000;
@@ -47,18 +48,25 @@ function protectCode(code) {
             return { codeCipher: safeStorage.encryptString(code).toString('base64') };
         }
     } catch {
-        // 非 Electron 测试环境使用配置文件中的明文回退。
+        // 无法使用系统安全存储时，不把可逆口令写入磁盘；只在内存中保留本次口令。
     }
-    return { code };
+    return {};
 }
 
-function revealCode(config) {
-    if (typeof config.code === 'string') return config.code;
-    if (typeof config.codeCipher === 'string' && config.codeCipher) {
+function createAuthVersion() {
+    return crypto.randomBytes(16).toString('hex');
+}
+
+function decryptStoredCode(config) {
+    if (typeof config.codeCipher !== 'string' || !config.codeCipher) return null;
+    try {
         const safeStorage = require('electron').safeStorage;
-        return safeStorage.decryptString(Buffer.from(config.codeCipher, 'base64'));
+        if (!safeStorage?.isEncryptionAvailable?.()) return null;
+        const code = safeStorage.decryptString(Buffer.from(config.codeCipher, 'base64'));
+        return typeof code === 'string' && code ? code : null;
+    } catch {
+        return null;
     }
-    throw new Error('没有保存的访问口令，请先执行“重置访问口令”');
 }
 
 function escapeHtml(value) {
@@ -244,6 +252,7 @@ module.exports = function activate(api) {
     const configPath = path.join(storageRoot(api), CONFIG_FILE);
     let config;
     let generatedCode = null;
+    let ephemeralCode = null;
     try {
         fs.mkdirSync(path.dirname(configPath), { recursive: true });
         if (fs.existsSync(configPath)) {
@@ -253,21 +262,43 @@ module.exports = function activate(api) {
                 || typeof config.passwordHash !== 'string' || !/^[a-f0-9]{128}$/.test(config.passwordHash)) {
                 throw new Error('配置格式无效');
             }
+            if ((config.authVersion !== undefined && (typeof config.authVersion !== 'string' || !/^[a-f0-9]{32}$/.test(config.authVersion)))
+                || (config.codeCipher !== undefined && (typeof config.codeCipher !== 'string' || !config.codeCipher))) {
+                throw new Error('配置格式无效');
+            }
+            let changed = false;
+            if (Object.prototype.hasOwnProperty.call(config, 'code')) {
+                const legacyCode = typeof config.code === 'string' ? config.code : '';
+                delete config.code;
+                changed = true;
+                if (legacyCode && !config.codeCipher) {
+                    const protectedCode = protectCode(legacyCode);
+                    if (protectedCode.codeCipher) config.codeCipher = protectedCode.codeCipher;
+                }
+            }
+            if (!config.authVersion) {
+                config.authVersion = createAuthVersion();
+                changed = true;
+            }
+            if (changed) writeConfigFile(configPath, config);
         } else {
             generatedCode = accessCode();
             const salt = crypto.randomBytes(16).toString('hex');
-            config = { port: 8765, salt, passwordHash: hashPassword(generatedCode, salt), ...protectCode(generatedCode) };
+            config = {
+                port: 8765,
+                salt,
+                passwordHash: hashPassword(generatedCode, salt),
+                authVersion: createAuthVersion(),
+                ...protectCode(generatedCode),
+            };
             writeConfigFile(configPath, config);
         }
-        if (typeof config.code !== 'string' && typeof config.codeCipher !== 'string') {
-            generatedCode = accessCode();
-            config.salt = crypto.randomBytes(16).toString('hex');
-            config.passwordHash = hashPassword(generatedCode, config.salt);
-            Object.assign(config, protectCode(generatedCode));
-            writeConfigFile(configPath, config);
-        }
+        ephemeralCode = generatedCode;
     } catch (error) {
-        api.log.warn('手机遥控配置加载失败', { error: String(error?.message || error) });
+        // JSON 解析或系统错误的消息可能带出配置片段，不把原始错误写入日志。
+        api.log.warn('手机遥控配置加载失败，请检查配置后在本机执行“重置访问口令”', {
+            reason: error instanceof SyntaxError ? 'JSON_SYNTAX' : (error?.code || 'INVALID_CONFIG'),
+        });
         return;
     }
 
@@ -323,37 +354,46 @@ module.exports = function activate(api) {
         };
     }
 
-    function saveConfig() {
-        writeConfigFile(configPath, config);
-    }
-
     function resetCode() {
         const code = accessCode();
-        config.salt = crypto.randomBytes(16).toString('hex');
-        config.passwordHash = hashPassword(code, config.salt);
-        delete config.code;
-        delete config.codeCipher;
-        Object.assign(config, protectCode(code));
-        saveConfig();
+        const next = {
+            ...config,
+            salt: crypto.randomBytes(16).toString('hex'),
+            passwordHash: '',
+            authVersion: createAuthVersion(),
+        };
+        next.passwordHash = hashPassword(code, next.salt);
+        delete next.code;
+        delete next.codeCipher;
+        Object.assign(next, protectCode(code));
+        // 先落盘新口令与新会话版本；即使后面会话文件写入失败，重启也会拒绝旧版本会话。
+        writeConfigFile(configPath, next);
+        config = next;
+        ephemeralCode = code;
         clearCatalog();
-        remote?.clearSessions();
+        remote?.clearSessions(true, config.authVersion);
         return { code, ...getInfo() };
+    }
+
+    function revealCode() {
+        if (ephemeralCode) return ephemeralCode;
+        const stored = decryptStoredCode(config);
+        if (stored) return stored;
+        throw new Error('当前无法读取访问口令。请在本机 Folia 命令面板执行“手机遥控：重置访问口令”获取新口令。');
     }
 
     function showQr() {
         if (!remote) throw new Error('手机遥控服务尚未启动');
         const url = localUrls().find((entry) => !entry.startsWith('http://127.0.0.1:')) || localUrls()[0];
         if (!url) throw new Error('没有找到可用的局域网地址');
-        const code = revealCode(config);
         const electron = require('electron');
         if (!electron?.BrowserWindow) throw new Error('当前环境无法打开二维码窗口');
-        if (qrWindow && !qrWindow.isDestroyed()) {
-            qrWindow.focus();
-            return { url, code };
-        }
-        const payload = `${url}#code=${encodeURIComponent(code)}`;
-        const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Folia 手机遥控二维码</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#080c17;color:#f4f7ff;font-family:"Segoe UI","Microsoft YaHei",sans-serif}.card{width:min(92vw,420px);padding:26px;text-align:center;border:1px solid #ffffff1a;border-radius:24px;background:#141c30}h1{margin:0 0 6px;font-size:22px}p{margin:8px 0;color:#98a3bd;font-size:13px}.qr{width:100%;max-width:300px;margin:18px auto 12px;border-radius:14px;overflow:hidden;background:#fff}.qr svg{display:block;width:100%;height:auto}.url{color:#7c8cff;font-size:13px;word-break:break-all}.code{margin-top:14px;color:#f4f7ff;font-size:20px;font-weight:700;letter-spacing:.16em}.warning{margin-top:16px;padding-top:14px;border-top:1px solid #ffffff14;color:#ffb4bd;font-size:12px;line-height:1.6}</style></head><body><main class="card"><h1>手机扫码遥控</h1><p>手机连接同一 Wi-Fi 后扫描</p><div class="qr">${qrSvg(payload)}</div><div class="url">${escapeHtml(url)}</div><div class="code">${escapeHtml(code)}</div><div class="warning">二维码包含永久访问口令，请勿截图外发。</div></main></body></html>`;
-        qrWindow = new electron.BrowserWindow({
+        const pairing = remote.createPairing(PAIRING_TTL_MS);
+        const payload = `${url}#pair=${encodeURIComponent(pairing.token)}`;
+        const ttlSeconds = Math.max(1, Math.ceil((pairing.expiresAt - Date.now()) / 1000));
+        const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Folia 手机遥控二维码</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#080c17;color:#f4f7ff;font-family:"Segoe UI","Microsoft YaHei",sans-serif}.card{width:min(92vw,420px);padding:26px;text-align:center;border:1px solid #ffffff1a;border-radius:24px;background:#141c30}h1{margin:0 0 6px;font-size:22px}p{margin:8px 0;color:#98a3bd;font-size:13px}.qr{width:100%;max-width:300px;margin:18px auto 12px;border-radius:14px;overflow:hidden;background:#fff}.qr svg{display:block;width:100%;height:auto}.url{color:#7c8cff;font-size:13px;word-break:break-all}.warning{margin-top:16px;padding-top:14px;border-top:1px solid #ffffff14;color:#ffb4bd;font-size:12px;line-height:1.6}</style></head><body><main class="card"><h1>手机扫码配对</h1><p>手机连接同一 Wi-Fi 后扫描</p><div class="qr">${qrSvg(payload)}</div><div class="url">${escapeHtml(url)}</div><div class="warning">二维码是短期配对码：2 分钟内有效，仅能使用一次。请勿截图外发；过期后重新打开二维码即可。</div></main></body></html>`;
+        if (qrWindow && !qrWindow.isDestroyed()) qrWindow.destroy();
+        const createdWindow = new electron.BrowserWindow({
             width: 440,
             height: 610,
             resizable: false,
@@ -361,15 +401,18 @@ module.exports = function activate(api) {
             title: 'Folia 手机遥控二维码',
             webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
         });
-        qrWindow.setMenu?.(null);
-        qrWindow.on('closed', () => { qrWindow = null; });
-        qrWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch((error) => {
-            api.log.warn('二维码窗口加载失败', { error: String(error?.message || error) });
+        qrWindow = createdWindow;
+        createdWindow.setMenu?.(null);
+        createdWindow.on('closed', () => { if (qrWindow === createdWindow) qrWindow = null; });
+        createdWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch((error) => {
+            // loadURL 的错误信息可能附带含配对码的 data URL，只记录安全错误码。
+            api.log.warn('二维码窗口加载失败', { reason: error?.code || error?.name || 'LOAD_FAILED' });
         });
-        return { url, code };
+        return { url, expiresAt: pairing.expiresAt, ttlSeconds };
     }
 
     api.rpc.handle('remote-info', () => getInfo());
+    api.rpc.handle('remote-show-code', () => ({ code: revealCode(), ...getInfo() }));
     api.rpc.handle('remote-reset-code', () => resetCode());
     api.rpc.handle('remote-show-qr', () => showQr());
 
@@ -489,6 +532,7 @@ module.exports = function activate(api) {
     startRemoteServer({
         port: config.port,
         sessionFile: path.join(storageRoot(api), SESSIONS_FILE),
+        sessionVersion: config.authVersion,
         verifyPassword(password) {
             const actual = Buffer.from(hashPassword(password, config.salt), 'hex');
             const expected = Buffer.from(config.passwordHash, 'hex');
@@ -507,10 +551,14 @@ module.exports = function activate(api) {
         remote = started;
         const info = getInfo();
         api.log.info(`手机遥控已启动：${info.urls[0]}`, { port: info.port, addresses: info.urls });
-        if (generatedCode) api.log.warn(`手机遥控首次访问口令：${generatedCode}（仅本次显示，遗失后请执行“重置访问口令”）`);
+        if (generatedCode) {
+            api.log.info('手机遥控已生成访问口令，口令不会写入日志。请在本机 Folia 命令面板执行“手机遥控：查看访问口令”查看，或执行“手机遥控：重置访问口令”。');
+        }
     }).catch((error) => {
-        api.log.warn('手机遥控启动失败', { error: String(error?.message || error) });
-        if (generatedCode) api.log.warn(`手机遥控首次访问口令：${generatedCode}（服务启动失败，请解决端口或权限问题后重试）`);
+        api.log.warn('手机遥控启动失败，请检查端口或权限', { reason: error?.code || 'START_FAILED' });
+        if (generatedCode) {
+            api.log.warn('手机遥控首次启动失败，口令不会写入日志。请解决问题后在本机 Folia 命令面板执行“手机遥控：重置访问口令”获取新口令。');
+        }
     });
 
     api.log.info(`手机遥控 ${api.manifest.version} 已加载`);

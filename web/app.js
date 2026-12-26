@@ -1037,6 +1037,18 @@ async function loginWithPassword(password) {
   }
 }
 
+async function loginWithPairing(token) {
+  $('loginError').textContent = '';
+  try {
+    await request('/api/pair', { method: 'POST', body: JSON.stringify({ token }) });
+    showRemote();
+    return true;
+  } catch (error) {
+    $('loginError').textContent = error.message;
+    return false;
+  }
+}
+
 /* ---------- 事件绑定 ---------- */
 $('loginForm').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -1234,14 +1246,17 @@ bindQueueScroll();
 (async () => {
   const params = new URLSearchParams(location.hash.slice(1));
   const scannedCode = params.get('code');
-  if (scannedCode) history.replaceState(null, '', location.pathname + location.search);
+  const pairingToken = params.get('pair');
+  if (scannedCode || pairingToken) history.replaceState(null, '', location.pathname + location.search);
   try {
     const data = await request('/api/state');
     applyState(data.state);
     showRemote();
   } catch (error) {
     showLogin();
-    if (scannedCode) {
+    if (pairingToken) {
+      await loginWithPairing(pairingToken);
+    } else if (scannedCode) {
       $('password').value = scannedCode;
       await loginWithPassword(scannedCode);
     }

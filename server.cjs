@@ -10,6 +10,9 @@ const SESSION_COOKIE = 'folia_remote_session';
 // 浏览器允许的最长 Cookie 有效期（400 天），登录状态会持久化到磁盘，Folia 重启后仍然有效。
 const SESSION_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
 const MAX_SESSIONS = 32;
+const MAX_PAIRINGS = 32;
+const PAIRING_TTL_MS = 2 * 60 * 1000;
+const PAIRING_TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,128}$/;
 const BODY_LIMIT = 16 * 1024;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 5;
@@ -95,21 +98,27 @@ function readJson(req) {
     });
 }
 
-function loadPersistedSessions(file) {
-    const sessions = new Map();
-    if (!file) return sessions;
+function loadPersistedSessions(file, expectedVersion) {
+    const result = { sessions: new Map(), rejected: false };
+    if (!file) return result;
+    let parsed;
     try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-        const tokens = Array.isArray(parsed?.tokens) ? parsed.tokens : [];
-        for (const token of tokens) {
-            if (typeof token === 'string' && /^[A-Za-z0-9_-]{20,128}$/.test(token)) {
-                sessions.set(token, { createdAt: Date.now() });
-            }
-        }
-    } catch {
-        // 文件不存在或损坏时从空会话开始。
+        parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+        if (error?.code === 'ENOENT') return result;
+        result.rejected = true;
+        return result;
     }
-    return sessions;
+    if (!parsed || typeof parsed !== 'object'
+        || typeof expectedVersion !== 'string' || !expectedVersion
+        || parsed.version !== expectedVersion
+        || !Array.isArray(parsed.tokens)
+        || parsed.tokens.some((token) => typeof token !== 'string' || !PAIRING_TOKEN_PATTERN.test(token))) {
+        result.rejected = true;
+        return result;
+    }
+    for (const token of parsed.tokens) result.sessions.set(token, { createdAt: Date.now() });
+    return result;
 }
 
 function cleanMap(map, now, ttl) {
@@ -173,11 +182,17 @@ function validateAction(body) {
 }
 
 function createRemoteServer(options) {
-    const sessions = loadPersistedSessions(options.sessionFile);
+    if (typeof options.sessionVersion !== 'string' || !/^[a-f0-9]{32}$/.test(options.sessionVersion)) {
+        throw new Error('会话版本无效');
+    }
+    let sessionVersion = options.sessionVersion;
+    const loaded = loadPersistedSessions(options.sessionFile, sessionVersion);
+    const sessions = loaded.sessions;
     const loginFailures = new Map();
     const requestBuckets = new Map();
     const actionBuckets = new Map();
     const eventClients = new Set();
+    const pairings = new Map();
     let lastStateJson = '';
     let lastQueueJson = '';
     let actionChain = Promise.resolve();
@@ -187,11 +202,17 @@ function createRemoteServer(options) {
         try {
             fs.mkdirSync(path.dirname(options.sessionFile), { recursive: true });
             const temporary = `${options.sessionFile}.${process.pid}.tmp`;
-            fs.writeFileSync(temporary, JSON.stringify({ tokens: [...sessions.keys()] }), { encoding: 'utf8', mode: 0o600 });
+            fs.writeFileSync(temporary, JSON.stringify({ version: sessionVersion, tokens: [...sessions.keys()] }), { encoding: 'utf8', mode: 0o600 });
             fs.renameSync(temporary, options.sessionFile);
         } catch (error) {
             options.logger.warn('手机遥控登录状态保存失败', { error: String(error?.message || error) });
         }
+    }
+
+    if (loaded.rejected) {
+        options.logger.warn('手机遥控发现旧版本或无法验证的登录状态，已全部拒绝，请重新登录');
+        // 尽力用当前版本覆盖旧文件；即使覆盖失败，下次加载仍会因版本不符而拒绝旧令牌。
+        persistSessions();
     }
 
     function send(res, status, body, headers = {}) {
@@ -273,6 +294,46 @@ function createRemoteServer(options) {
                 // 已断开。
             }
         }
+    }
+
+    function issueSession(res) {
+        const token = crypto.randomBytes(32).toString('base64url');
+        sessions.set(token, { createdAt: Date.now() });
+        while (sessions.size > MAX_SESSIONS) {
+            const evicted = sessions.keys().next().value;
+            sessions.delete(evicted);
+            closeEvents((client) => client.token === evicted);
+        }
+        persistSessions();
+        send(res, 200, { ok: true }, {
+            'Set-Cookie': `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE}`,
+        });
+    }
+
+    function prunePairings(now = Date.now()) {
+        for (const [token, expiresAt] of pairings) {
+            if (expiresAt <= now) pairings.delete(token);
+        }
+    }
+
+    function createPairing(ttlMs = PAIRING_TTL_MS) {
+        const now = Date.now();
+        prunePairings(now);
+        const lifetime = Number.isFinite(ttlMs) ? Math.min(Math.max(Math.floor(ttlMs), 1), 10 * 60 * 1000) : PAIRING_TTL_MS;
+        const token = crypto.randomBytes(32).toString('base64url');
+        const expiresAt = now + lifetime;
+        pairings.set(token, expiresAt);
+        while (pairings.size > MAX_PAIRINGS) pairings.delete(pairings.keys().next().value);
+        return { token, expiresAt };
+    }
+
+    function consumePairing(token) {
+        if (typeof token !== 'string' || !PAIRING_TOKEN_PATTERN.test(token)) return false;
+        const now = Date.now();
+        prunePairings(now);
+        if (!pairings.has(token)) return false;
+        pairings.delete(token);
+        return true;
     }
 
     function openEvents(req, res) {
@@ -366,15 +427,18 @@ function createRemoteServer(options) {
                 throw new HttpError(401, '访问口令不正确');
             }
             loginFailures.delete(ip);
-            const token = crypto.randomBytes(32).toString('base64url');
-            sessions.set(token, { createdAt: now });
-            while (sessions.size > MAX_SESSIONS) {
-                sessions.delete(sessions.keys().next().value);
+            issueSession(res);
+            return;
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/pair') {
+            if (req.headers['x-folia-remote'] !== '1') throw new HttpError(403, '缺少安全请求标记');
+            if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+                throw new HttpError(415, '需要 JSON 请求');
             }
-            persistSessions();
-            send(res, 200, { ok: true }, {
-                'Set-Cookie': `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE}`,
-            });
+            const body = await readJson(req);
+            if (!consumePairing(body?.token)) throw new HttpError(401, '配对码无效或已过期，请重新打开二维码');
+            issueSession(res);
             return;
         }
 
@@ -458,11 +522,14 @@ function createRemoteServer(options) {
     return {
         server,
         notify,
-        clearSessions(persist = true) {
+        createPairing,
+        clearSessions(persist = true, nextVersion) {
+            if (typeof nextVersion === 'string' && nextVersion) sessionVersion = nextVersion;
             sessions.clear();
             loginFailures.clear();
             requestBuckets.clear();
             actionBuckets.clear();
+            pairings.clear();
             closeEvents();
             if (persist) persistSessions();
         },

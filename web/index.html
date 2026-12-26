@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1b2a4a">
   <title>Folia 手机遥控</title>
-  <link rel="stylesheet" href="/style.css?v=1.3.6">
-  <script src="/app.js?v=1.3.6" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.3.7">
+  <script src="/app.js?v=1.3.7" defer></script>
 </head>
 <body>
   <main id="loginView" class="login-view">
@@ -14,14 +14,14 @@
       <div class="brand-mark">F</div>
       <p class="eyebrow">FOLIA · LAN REMOTE</p>
       <h1>手机遥控</h1>
-      <p class="login-desc">输入 Folia 命令面板中显示的访问口令。仅限同一局域网使用，登录后长期有效。</p>
+      <p class="login-desc">在本机 Folia 命令面板执行「手机遥控：查看访问口令」获取当前口令，或扫描「手机遥控：显示二维码」。仅限同一局域网使用。</p>
       <form id="loginForm" class="login-form">
         <label for="password">访问口令</label>
         <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" placeholder="8 位访问口令" required>
         <button class="primary" type="submit">连接播放器</button>
         <p id="loginError" class="error" role="alert"></p>
       </form>
-      <div class="notice">也可以扫描 Folia 命令面板中的「手机遥控：显示二维码」自动登录。忘记口令请执行「重置访问口令」。</div>
+      <div class="notice">二维码是 2 分钟内有效、只能使用一次的手机配对码。访问口令不会写入日志；忘记口令、无法查看口令或需要让旧设备退出时，请在本机执行「手机遥控：重置访问口令」。</div>
     </div>
   </main>
 
